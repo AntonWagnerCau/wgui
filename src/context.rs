@@ -111,6 +111,7 @@ impl Context {
             let (edit_tx, edit_rx) = mpsc::channel::<(ElementId, Value)>();
             let shutdown = Arc::new(AtomicBool::new(false));
             let frame_clock = server::FrameClock::new();
+            let (client_tx, client_rx) = mpsc::channel::<server::Client>();
 
             let http_handle = server::spawn_http(
                 shutdown.clone(),
@@ -119,8 +120,15 @@ impl Context {
                 opts.favicon,
                 opts.glow,
                 frame_clock.clone(),
+                client_tx.clone(),
             );
-            let ws_handle = server::spawn_ws(ws_rx, edit_tx, ws_listener, shutdown.clone());
+            let ws_handle = server::spawn_ws(
+                ws_rx,
+                edit_tx,
+                ws_listener,
+                shutdown.clone(),
+                (client_tx, client_rx),
+            );
 
             println!("wgui: UI available at http://{bind_addr}:{http_port}");
 

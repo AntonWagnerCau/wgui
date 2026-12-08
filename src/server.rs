@@ -13,6 +13,9 @@ use crate::protocol::{ClientMsg, ServerMsg};
 
 const HTML_TEMPLATE: &str = include_str!("frontend.html");
 
+/// A browser connected over WebSocket, from either listener.
+pub type Client = tungstenite::WebSocket<TcpStream>;
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -28,11 +31,12 @@ pub fn spawn_http(
     favicon: Option<Vec<u8>>,
     glow: crate::context::Glow,
     frame_clock: FrameClock,
+    clients: mpsc::Sender<Client>,
 ) -> thread::JoinHandle<()> {
     let html = HTML_TEMPLATE
         .replace("__WGUI_TITLE__", &html_escape(title))
         .replace("__WGUI_GLOW__", glow.as_str());
-    let site = Arc::new(Site { html, favicon, frame_clock });
+    let site = Arc::new(Site { html, favicon, frame_clock, clients });
     thread::Builder::new()
         .name("wgui-http".into())
         .spawn(move || run_http(shutdown, listener, site))
@@ -40,15 +44,18 @@ pub fn spawn_http(
 }
 
 /// Spawn the WebSocket server thread. Returns the join handle.
+/// It serves the clients of its own listener and those `clients` delivers
+/// from the HTTP thread.
 pub fn spawn_ws(
     ws_rx: mpsc::Receiver<Vec<ServerMsg>>,
     edit_tx: mpsc::Sender<(String, crate::element::Value)>,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
+    clients: (mpsc::Sender<Client>, mpsc::Receiver<Client>),
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("wgui-ws".into())
-        .spawn(move || run_ws(ws_rx, edit_tx, listener, shutdown))
+        .spawn(move || run_ws(ws_rx, edit_tx, listener, shutdown, clients))
         .expect("failed to spawn wgui WS thread")
 }
 
@@ -83,6 +90,7 @@ struct Site {
     html: String,
     favicon: Option<Vec<u8>>,
     frame_clock: FrameClock,
+    clients: mpsc::Sender<Client>,
 }
 
 fn run_http(shutdown: Arc<AtomicBool>, listener: TcpListener, site: Arc<Site>) {
@@ -129,18 +137,44 @@ fn serve_request(mut stream: TcpStream, site: &Site) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-    let mut head = Vec::new();
+    let mut received = Vec::new();
     let mut chunk = [0u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+    let head_end = loop {
+        if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
         let read = stream.read(&mut chunk)?;
-        if read == 0 || head.len() > 16 * 1024 {
+        if read == 0 || received.len() > 16 * 1024 {
             return Ok(());
         }
-        head.extend_from_slice(&chunk[..read]);
-    }
-    let head = String::from_utf8_lossy(&head);
+        received.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&received[..head_end]);
     let target = head.split_whitespace().nth(1).unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
+
+    // The WebSocket next to the page on the same port, so whatever proxy
+    // serves the page (a path prefix, another port, TLS) carries it too.
+    if path == "/ws" {
+        let upgrade = header(&head, "Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        if let (true, Some(key)) = (upgrade, header(&head, "Sec-WebSocket-Key")) {
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            stream.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .as_bytes(),
+            )?;
+            let ws = tungstenite::WebSocket::from_partially_read(
+                stream,
+                received[head_end..].to_vec(),
+                tungstenite::protocol::Role::Server,
+                None,
+            );
+            let _ = site.clients.send(ws);
+            return Ok(());
+        }
+    }
 
     let ping;
     let (status, content_type, body): (&str, &str, &[u8]) = match path {
@@ -170,11 +204,20 @@ fn serve_request(mut stream: TcpStream, site: &Site) -> std::io::Result<()> {
     stream.shutdown(Shutdown::Write)
 }
 
+/// The value of the first header called `name` in a request head.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 fn run_ws(
     ws_rx: mpsc::Receiver<Vec<ServerMsg>>,
     edit_tx: mpsc::Sender<(String, crate::element::Value)>,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
+    (pending_tx, pending_rx): (mpsc::Sender<Client>, mpsc::Receiver<Client>),
 ) {
     let addr = listener.local_addr().expect("wgui: WS listener has no local addr");
 
@@ -186,13 +229,12 @@ fn run_ws(
 
     // Local mirror of UI state, updated from incoming ServerMsg
     let mut mirror: IndexMap<String, ElementDecl> = IndexMap::new();
-    let mut clients: Vec<tungstenite::WebSocket<TcpStream>> = Vec::new();
+    let mut clients: Vec<Client> = Vec::new();
 
     // Handshakes run on short-lived threads and deliver finished sockets
-    // here, so a socket that connects but never speaks (browser preconnect,
-    // an aborted tab) can only stall its own thread — the pump loop keeps
-    // accepting and serving clients throughout.
-    let (pending_tx, pending_rx) = mpsc::channel::<tungstenite::WebSocket<TcpStream>>();
+    // through `pending_rx`, so a socket that connects but never speaks
+    // (browser preconnect, an aborted tab) can only stall its own thread —
+    // the pump loop keeps accepting and serving clients throughout.
 
     loop {
         // Check shutdown signal

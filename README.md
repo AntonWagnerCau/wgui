@@ -38,6 +38,11 @@ loop {
 
 Access the GUI at `http://localhost:9080` (port configurable).
 
+The page, its WebSocket (`/ws`) and its liveness probe (`/ping`) share that one port, and the
+page finds the other two relative to its own URL. So a reverse proxy that forwards the HTTP port,
+under any path prefix, host or with TLS, carries the whole UI (for example Open OnDemand's
+`/rnode/<host>/<port>/`).
+
 ### Tabs
 
 Windows can be grouped into tabs (pages); the browser shows a tab bar and only

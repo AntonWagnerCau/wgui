@@ -10,7 +10,7 @@
 
   <title>__WGUI_TITLE__</title>
 
-  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="icon" type="image/png" href="favicon.png">
 
   <style>
     *,
@@ -3075,9 +3075,10 @@
 
 
 
-      const wsPort = parseInt(location.port) + 1;
-
-      const wsUrl = `ws://${location.hostname}:${wsPort}`;
+      // The server answers `ping` and the WebSocket `ws` next to the page, so
+      // both work wherever a proxy mounts it (path prefix, other port, TLS).
+      const basePath = location.pathname.replace(/\/(index\.html)?$/, '') + '/';
+      const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${basePath}ws`;
 
 
 
@@ -3347,7 +3348,7 @@
 
       function probeThenConnect() {
 
-        fetch('/ping', { cache: 'no-store' })
+        fetch(`${basePath}ping`, { cache: 'no-store' })
 
           .then(() => connect())
 
